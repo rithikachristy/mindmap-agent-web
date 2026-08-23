@@ -30,18 +30,7 @@ from pydantic import BaseModel
 sys.path.insert(0, os.path.dirname(__file__))
 
 from lib import llm, patch
-
-PROMPT_DIR = os.path.join(os.path.dirname(__file__), "prompts")
-
-
-def _load_prompt(name):
-    with open(os.path.join(PROMPT_DIR, name)) as f:
-        return f.read()
-
-
-INTAKE_PROMPT = _load_prompt("intake_agent.md")
-ARCHITECT_PROMPT = _load_prompt("architect_agent.md")
-CRITIQUE_PROMPT = _load_prompt("critique_agent.md")
+from lib.prompts import INTAKE_PROMPT, ARCHITECT_PROMPT, CRITIQUE_PROMPT
 
 app = FastAPI()
 
@@ -192,6 +181,15 @@ def health():
     }
 
 
-# Static frontend (public/index.html) -- mounted last so /api/* above
-# still resolves first.
-app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "public"), html=True), name="static")
+# Static frontend (public/index.html) -- mounted last so /api/* above still
+# resolves first. On Vercel this mount is normally unreachable anyway (Vercel
+# serves public/ directly from its CDN without invoking this function), but
+# it's what makes `uvicorn app:app` also serve the frontend for local dev.
+# Guarded because Vercel's Python function filesystem doesn't necessarily
+# contain public/ at all, and StaticFiles() raises immediately if the
+# directory is missing -- that would crash every route, not just this one,
+# since this line runs at import time.
+_public_dir = os.path.join(os.path.dirname(__file__), "public")
+if os.path.isdir(_public_dir):
+    app.mount("/", StaticFiles(directory=_public_dir, html=True), name="static")
+
