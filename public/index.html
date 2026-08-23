@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Mind-Map Agent</title>
+<script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+<script src="https://cdn.jsdelivr.net/npm/markmap-view@0.18"></script>
+<script src="https://cdn.jsdelivr.net/npm/markmap-lib@0.18/dist/browser/index.js"></script>
+<style>
+  :root {
+    --settled-bg:#f4f2ee; --settled-border:#c9c4b8; --settled-text:#3a3a35;
+    --flagged-bg:#fff1e2; --flagged-border:#e08e45; --flagged-text:#7a4a1a;
+    --ink:#2b2b28; --page:#faf9f6; --accent:#4a6b5a; --accent-dark:#375242;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--page); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; }
+  header { padding:18px 24px; border-bottom:1px solid #e3e0d8; display:flex; align-items:center; justify-content:space-between; }
+  header h1 { font-size:1.05rem; margin:0; }
+  header .status { font-size:0.8rem; color:#6b6a63; }
+  #layout { display:flex; height:calc(100vh - 58px); }
+  #mapPane { flex:1; position:relative; overflow:hidden; }
+  #mindmap { width:100%; height:100%; }
+  #sidePane { width:400px; border-left:1px solid #e3e0d8; padding:20px; overflow-y:auto; background:#fff; }
+  #sidePane h2 { font-size:0.95rem; margin:0 0 12px; }
+  .card { background:var(--page); border:1px solid #e3e0d8; border-radius:10px; padding:14px; margin-bottom:14px; font-size:0.88rem; line-height:1.5; }
+  textarea { width:100%; min-height:90px; border:1px solid #d8d5cc; border-radius:8px; padding:10px; font-family:inherit; font-size:0.9rem; resize:vertical; }
+  input[type=text] { width:100%; border:1px solid #d8d5cc; border-radius:8px; padding:9px 10px; font-family:inherit; font-size:0.9rem; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:7px; padding:9px 16px; font-size:0.87rem; cursor:pointer; margin-top:10px; }
+  button:hover { background:var(--accent-dark); }
+  button.ghost { background:transparent; border:1px solid #d8d5cc; color:var(--ink); }
+  button.danger { background:#b5473a; }
+  button:disabled { opacity:0.5; cursor:default; }
+  .log { font-size:0.78rem; color:#6b6a63; }
+  .log div { padding:3px 0; border-bottom:1px solid #ede9df; }
+  .concern { background:var(--flagged-bg); border:1px solid var(--flagged-border); color:var(--flagged-text); border-radius:7px; padding:10px; font-size:0.85rem; margin-top:8px; }
+  .spinner { display:inline-block; width:12px; height:12px; border:2px solid #c9c4b8; border-top-color:var(--accent); border-radius:50%; animation:spin 0.7s linear infinite; margin-right:6px; vertical-align:-1px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+
+  .markmap-foreign { overflow: visible !important; }
+  .markmap-foreign > div > div {
+    display: inline-block; padding: 6px 12px; border-radius: 7px;
+    background: var(--settled-bg); border: 1.5px solid var(--settled-border);
+    color: var(--settled-text); cursor: pointer;
+  }
+  .markmap-foreign > div > div:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
+  g[data-flagged="true"] .markmap-foreign > div > div {
+    background: var(--flagged-bg); border-color: var(--flagged-border); color: var(--flagged-text);
+  }
+
+  #editPopover {
+    position: fixed; display:none; background:#fff; border:1px solid #d8d5cc; border-radius:10px;
+    box-shadow:0 8px 24px rgba(0,0,0,0.16); width:320px; padding:14px; z-index:50; font-size:0.85rem;
+  }
+  #editPopover h4 { margin:0 0 8px; font-size:0.85rem; }
+  #editPopover .row { display:flex; gap:8px; margin-top:10px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AI Mind-Map Agent</h1>
+  <div class="status" id="statusLine">idle</div>
+</header>
+
+<div id="layout">
+  <div id="mapPane"><svg id="mindmap"></svg></div>
+  <div id="sidePane">
+    <h2>Start a mind map</h2>
+    <div class="card" id="startCard">
+      <textarea id="rawInput" placeholder="e.g. I want a mind map for planning my wedding. Budget-conscious, around 150 guests, no date set yet."></textarea>
+      <button id="startBtn" onclick="startIntake()">Start</button>
+    </div>
+    <div id="conversationCard"></div>
+    <div id="questionsCard"></div>
+    <h2 style="margin-top:22px;">Activity</h2>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<div id="editPopover">
+  <h4 id="editPopoverTitle"></h4>
+  <div id="editPopoverBody"></div>
+</div>
+
+<script>
+const state = {
+  conversation: [],
+  brief: null,
+  outline: null,
+  probingQueue: [],
+  currentBranch: null,
+};
+let mm = null;
+
+function setStatus(text) { document.getElementById('statusLine').textContent = text; }
+function logLine(text) {
+  const el = document.getElementById('log');
+  const div = document.createElement('div');
+  div.textContent = text;
+  el.prepend(div);
+}
+function spinner() { return '<span class="spinner"></span>'; }
+
+async function callApi(path, body) {
+  const resp = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`${path} -> ${resp.status}: ${text}`);
+  }
+  return resp.json();
+}
+
+// ---------- Intake ----------
+async function startIntake() {
+  const raw = document.getElementById('rawInput').value.trim();
+  if (!raw) return;
+  document.getElementById('startBtn').disabled = true;
+  state.conversation = [{ role: 'user', content: raw }];
+  document.getElementById('startCard').style.display = 'none';
+  setStatus(spinner() + 'Intake thinking…');
+  await intakeStep();
+}
+
+async function intakeStep() {
+  try {
+    const res = await callApi('/api/intake', { conversation: state.conversation });
+    if (res.type === 'question') {
+      showIntakeQuestion(res.question);
+    } else {
+      logLine('Intake brief ready.');
+      state.brief = res.brief;
+      document.getElementById('conversationCard').innerHTML = '';
+      await runDraft();
+    }
+  } catch (e) {
+    logLine('ERROR (intake): ' + e.message);
+    setStatus('error');
+  }
+}
+
+function showIntakeQuestion(question) {
+  setStatus('waiting for your answer');
+  const card = document.getElementById('conversationCard');
+  card.innerHTML = `
+    <div class="card">
+      <div><b>Intake asks:</b> ${escapeHtml(question)}</div>
+      <input type="text" id="intakeAnswer" placeholder="Your answer">
+      <button id="sendIntakeBtn">Send</button>
+    </div>`;
+  document.getElementById('sendIntakeBtn').onclick = () => submitIntakeAnswer(question);
+  document.getElementById('intakeAnswer').focus();
+}
+
+async function submitIntakeAnswer(question) {
+  const answer = document.getElementById('intakeAnswer').value.trim();
+  if (!answer) return;
+  logLine(`[Intake] ${question} -> ${answer}`);
+  state.conversation.push({ role: 'assistant', content: question });
+  state.conversation.push({ role: 'user', content: answer });
+  document.getElementById('conversationCard').innerHTML = '';
+  setStatus(spinner() + 'Intake thinking…');
+  await intakeStep();
+}
+
+// ---------- Draft ----------
+async function runDraft() {
+  setStatus(spinner() + 'Architect drafting…');
+  try {
+    const res = await callApi('/api/draft', { brief: state.brief });
+    if (res.error) { logLine('ERROR (draft): ' + res.error); setStatus('error'); return; }
+    state.outline = res.outline;
+    renderMap(state.outline);
+    logLine('First draft rendered.');
+    await runCritique();
+  } catch (e) {
+    logLine('ERROR (draft): ' + e.message);
+    setStatus('error');
+  }
+}
+
+// ---------- Critique loop ----------
+async function runCritique() {
+  setStatus(spinner() + 'Critique researching…');
+  try {
+    const critique = await callApi('/api/critique', { outline: state.outline });
+    logLine(`Critique: ${critique.probing_questions.length} question(s), ${critique.factual_additions.length} factual addition(s).`);
+    for (const fa of (critique.factual_additions || [])) {
+      setStatus(spinner() + `Applying factual addition to ${fa.branch}…`);
+      const res = await callApi('/api/refine', { outline: state.outline, branch: fa.branch, question: null, answer: fa.finding });
+      if (res.pushback) { logLine(`Push-back on ${fa.branch}: ${res.pushback}`); }
+      else { state.outline = res.outline; renderMap(state.outline); logLine(`Auto-resolved: ${fa.branch}`); }
+    }
+    state.probingQueue = critique.probing_questions || [];
+    await nextProbingQuestion();
+  } catch (e) {
+    logLine('ERROR (critique): ' + e.message);
+    setStatus('idle -- map is usable, critique step failed');
+  }
+}
+
+async function nextProbingQuestion() {
+  if (state.probingQueue.length === 0) {
+    setStatus('done -- click any node to edit or delete it');
+    document.getElementById('questionsCard').innerHTML = '';
+    return;
+  }
+  const pq = state.probingQueue.shift();
+  setStatus('waiting for your answer');
+  const card = document.getElementById('questionsCard');
+  card.innerHTML = `
+    <div class="card">
+      <div><b>[${escapeHtml(pq.branch)}]</b> ${escapeHtml(pq.question)}</div>
+      <input type="text" id="probingAnswer" placeholder="Your answer, or leave blank to skip">
+      <div class="row"><button id="sendProbingBtn">Send</button>
+      <button class="ghost" id="skipProbingBtn">Skip</button></div>
+    </div>`;
+  // Bound directly (not via inline onclick attribute strings) so the closure
+  // captures the real branch/question text, which may contain characters
+  // (em-dashes, curly quotes, emoji) that aren't safe to round-trip through
+  // an HTML attribute string.
+  document.getElementById('sendProbingBtn').onclick = () => submitProbingAnswer(pq.branch, pq.question);
+  document.getElementById('skipProbingBtn').onclick = () => nextProbingQuestion();
+  document.getElementById('probingAnswer').focus();
+}
+
+async function submitProbingAnswer(branch, question) {
+  const answer = document.getElementById('probingAnswer').value.trim();
+  if (!answer) { await nextProbingQuestion(); return; }
+  logLine(`[${branch}] ${question} -> ${answer}`);
+  setStatus(spinner() + `Refining ${branch}…`);
+  try {
+    const res = await callApi('/api/refine', { outline: state.outline, branch, question, answer });
+    if (res.pushback) { logLine(`Push-back on ${branch}: ${res.pushback}`); }
+    else { state.outline = res.outline; renderMap(state.outline); logLine(`Patched: ${branch}`); }
+  } catch (e) {
+    logLine('ERROR (refine): ' + e.message);
+  }
+  await nextProbingQuestion();
+}
+
+// ---------- Rendering + click-to-edit ----------
+function renderMap(outlineMd) {
+  const { Transformer } = window.markmap;
+  const transformer = new Transformer();
+  const { root } = transformer.transform(outlineMd);
+  const svg = document.getElementById('mindmap');
+  if (!mm) {
+    mm = window.markmap.Markmap.create(svg, { spacingVertical: 10 }, root);
+  } else {
+    mm.setData(root);
+    mm.fit();
+  }
+  setTimeout(tagFlaggedNodes, 200);
+}
+
+function tagFlaggedNodes() {
+  document.querySelectorAll('#mindmap g.markmap-node').forEach(g => {
+    const text = g.querySelector('.markmap-foreign > div > div');
+    if (text && text.textContent.toLowerCase().includes('flagged:')) g.setAttribute('data-flagged', 'true');
+    else g.removeAttribute('data-flagged');
+    if (text && !text.dataset.wired) {
+      text.dataset.wired = '1';
+      text.addEventListener('click', (e) => { e.stopPropagation(); openNodeMenu(text.textContent.trim(), e); });
+    }
+  });
+}
+
+function openNodeMenu(label, evt) {
+  const pop = document.getElementById('editPopover');
+  document.getElementById('editPopoverTitle').textContent = label;
+  document.getElementById('editPopoverBody').innerHTML = `
+    <textarea id="editText" placeholder="Describe the change, or leave blank and press Delete"></textarea>
+    <div class="row">
+      <button id="applyEditBtn">Apply edit</button>
+      <button class="danger" id="deleteNodeBtn">Delete</button>
+      <button class="ghost" id="cancelEditBtn">Cancel</button>
+    </div>
+    <div id="editVerdict"></div>`;
+  document.getElementById('applyEditBtn').onclick = () => {
+    const text = document.getElementById('editText').value.trim();
+    if (text) doEdit(label, 'edit', text, false);
+  };
+  document.getElementById('deleteNodeBtn').onclick = () => doEdit(label, 'delete', null, false);
+  document.getElementById('cancelEditBtn').onclick = closeNodeMenu;
+  pop.style.display = 'block';
+  pop.style.left = Math.min(evt.clientX, window.innerWidth - 340) + 'px';
+  pop.style.top = Math.min(evt.clientY, window.innerHeight - 220) + 'px';
+}
+function closeNodeMenu() { document.getElementById('editPopover').style.display = 'none'; }
+
+async function doEdit(branch, action, requestedChange, override) {
+  const verdictEl = document.getElementById('editVerdict');
+  verdictEl.innerHTML = spinner() + 'Checking with Critique…';
+  try {
+    const res = await callApi('/api/edit', { outline: state.outline, branch, action, requested_change: requestedChange, override });
+    if (res.error) { verdictEl.textContent = 'Error: ' + res.error; return; }
+    if (!res.applied && res.verdict && res.verdict.verdict === 'concern') {
+      verdictEl.innerHTML = `<div class="concern"><b>Before I do this:</b> ${escapeHtml(res.verdict.reasoning)}</div>
+        <div class="row"><button id="proceedAnywayBtn">Proceed anyway</button>
+        <button class="ghost" onclick="closeNodeMenu()">Cancel</button></div>`;
+      // bound directly (not via an inline onclick string) so the closure captures
+      // the real branch/action/requestedChange values, not string-encoded ones
+      document.getElementById('proceedAnywayBtn').onclick = () => doEdit(branch, action, requestedChange, true);
+      return;
+    }
+    state.outline = res.outline;
+    renderMap(state.outline);
+    logLine(`${action === 'delete' ? 'Deleted' : 'Edited'}: ${branch}${res.overridden ? ' (override)' : ''}`);
+    closeNodeMenu();
+  } catch (e) {
+    verdictEl.textContent = 'Error: ' + e.message;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  if (!document.getElementById('editPopover').contains(e.target)) closeNodeMenu();
+});
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+</script>
+
+</body>
+</html>
